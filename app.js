@@ -85,6 +85,89 @@
   ];
   var YEAR_BUDGET = 6000000; // 여행통장 연 600만원
 
+  // ---------- 외화 → 원화 환산 ----------
+  // amount 는 항상 원화로 저장 (합계·예산 계산은 그대로), 외화면 cur/orig/rate/rateDate 를 같이 저장
+  var CURRENCIES = [
+    { code: "KRW", label: "원 (KRW)", unit: "원", dec: 0 },
+    { code: "JPY", label: "엔 (JPY)", unit: "엔", dec: 0, per: 100 },
+    { code: "USD", label: "달러 (USD)", unit: "달러", dec: 2, per: 1 },
+    { code: "VND", label: "베트남 동 (VND)", unit: "동", dec: 0, per: 1000 },
+    { code: "THB", label: "태국 바트 (THB)", unit: "바트", dec: 2, per: 1 },
+    { code: "TWD", label: "대만 달러 (TWD)", unit: "대만달러", dec: 2, per: 1 },
+    { code: "IDR", label: "인니 루피아 (IDR)", unit: "루피아", dec: 0, per: 1000 }
+  ];
+  var FX_KEY = "hangjeokFxRates_v1";
+
+  function curInfo(code) {
+    return CURRENCIES.find(function (c) { return c.code === code; }) || CURRENCIES[0];
+  }
+  function fmtOrig(n, code) {
+    var c = curInfo(code);
+    return Number(n).toLocaleString("ko-KR", { maximumFractionDigits: c.dec }) + c.unit;
+  }
+  function fxCache() {
+    try { return JSON.parse(localStorage.getItem(FX_KEY)) || {}; } catch (e) { return {}; }
+  }
+  function fxSave(date, rates) {
+    try {
+      var all = fxCache();
+      all[date] = rates;
+      localStorage.setItem(FX_KEY, JSON.stringify(all));
+    } catch (e) { /* 저장 실패해도 환산은 계속 */ }
+  }
+  // date(YYYY-MM-DD) 기준 환율 → { rates: {JPY: 1엔당 원화, ...}, date: 실제 기준일, stale: 캐시 대체 여부 }
+  var fxPending = {};
+  function getFxRates(date) {
+    var today = todayStr();
+    if (!date || date > today) date = today;
+    var cached = fxCache()[date];
+    if (cached) return Promise.resolve({ rates: cached, date: date, stale: false });
+    if (fxPending[date]) return fxPending[date];
+    var tag = date === today ? "latest" : date;
+    var urls = [
+      "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@" + tag + "/v1/currencies/krw.json",
+      "https://" + date + ".currency-api.pages.dev/v1/currencies/krw.json"
+    ];
+    function tryUrl(i) {
+      if (i >= urls.length) return Promise.reject(new Error("fx"));
+      return fetch(urls[i], { cache: "no-store" }).then(function (r) {
+        if (!r.ok) throw new Error("http " + r.status);
+        return r.json();
+      }).then(function (j) {
+        var k = j && j.krw;
+        if (!k) throw new Error("bad");
+        var rates = {};
+        CURRENCIES.forEach(function (c) {
+          var v = k[c.code.toLowerCase()];
+          if (c.code !== "KRW" && v) rates[c.code] = 1 / v;
+        });
+        if (!rates.JPY) throw new Error("bad");
+        return rates;
+      }).catch(function () { return tryUrl(i + 1); });
+    }
+    fxPending[date] = tryUrl(0).then(function (rates) {
+      fxSave(date, rates);
+      delete fxPending[date];
+      return { rates: rates, date: date, stale: false };
+    }).catch(function () {
+      delete fxPending[date];
+      // 인터넷이 안 되면 가장 가까운 날짜의 저장된 환율로 대체
+      var all = fxCache();
+      var keys = Object.keys(all).sort();
+      if (!keys.length) return null;
+      var best = keys[0];
+      keys.forEach(function (d) { if (Math.abs(strToDate(d) - strToDate(date)) < Math.abs(strToDate(best) - strToDate(date))) best = d; });
+      return { rates: all[best], date: best, stale: true };
+    });
+    return fxPending[date];
+  }
+  function rateText(code, rate, date) {
+    var c = curInfo(code);
+    var per = c.per || 1;
+    var v = rate * per;
+    return per.toLocaleString("ko-KR") + c.unit + " = " + v.toLocaleString("ko-KR", { maximumFractionDigits: v < 100 ? 2 : 1 }) + "원" + (date ? " (" + date.slice(5).replace("-", "/") + " 기준)" : "");
+  }
+
   function catLabel(key) {
     var c = EXP_CATS.find(function (x) { return x.key === key; });
     return c ? c.label : "기타";
@@ -886,16 +969,63 @@
     });
     var titleIn = makeInput("text");
     titleIn.placeholder = "예: 렌터카 3일, 식비 전체";
-    var amtIn = makeInput("text");
-    amtIn.inputMode = "numeric";
-    amtIn.placeholder = "예: 150,000";
-    // 입력하는 동안 세 자리마다 쉼표
-    amtIn.addEventListener("input", function () {
-      var digits = amtIn.value.replace(/[^\d]/g, "");
-      amtIn.value = digits ? Number(digits).toLocaleString("ko-KR") : "";
+    var curSel = document.createElement("select");
+    CURRENCIES.forEach(function (c) {
+      var o = document.createElement("option");
+      o.value = c.code;
+      o.textContent = c.label;
+      curSel.appendChild(o);
     });
+    var amtIn = makeInput("text");
+    amtIn.inputMode = "decimal";
+    amtIn.placeholder = "예: 150,000";
+    var fxNote = document.createElement("div");
+    fxNote.className = "fx-note";
+    var amtField; // makeField 결과 (라벨 바꾸려고)
+
+    function parseAmt() {
+      var s = String(amtIn.value).replace(/[^\d.]/g, "");
+      return Number(s) || 0;
+    }
+    // 입력하는 동안 세 자리마다 쉼표 (소수 통화는 소수점 2자리까지)
+    amtIn.addEventListener("input", function () {
+      var c = curInfo(curSel.value);
+      var s = amtIn.value.replace(c.dec ? /[^\d.]/g : /[^\d]/g, "");
+      var parts = s.split(".");
+      var intPart = parts[0] ? Number(parts[0]).toLocaleString("ko-KR") : (parts.length > 1 ? "0" : "");
+      amtIn.value = parts.length > 1 ? intPart + "." + parts.slice(1).join("").slice(0, c.dec) : intPart;
+      updateFx();
+    });
+
+    var fxSeq = 0;
+    function updateFx() {
+      var code = curSel.value;
+      var c = curInfo(code);
+      if (amtField) amtField.querySelector("label").textContent = "금액 (" + c.unit + ")";
+      amtIn.placeholder = code === "KRW" ? "예: 150,000" : code === "JPY" ? "예: 3,500" : code === "USD" ? "예: 25.50" : "금액";
+      if (code === "KRW") { fxNote.textContent = ""; fxNote.style.display = "none"; return; }
+      fxNote.style.display = "";
+      var seq = ++fxSeq;
+      fxNote.textContent = "환율 불러오는 중…";
+      getFxRates(fxDate()).then(function (fx) {
+        if (seq !== fxSeq) return;
+        if (!fx || !fx.rates[code]) { fxNote.textContent = "환율을 못 불러왔어요 (저장할 때 직접 입력)"; return; }
+        var rate = fx.rates[code];
+        var a = parseAmt();
+        fxNote.textContent = (a ? "≈ " + won(a * rate) + " · " : "") + rateText(code, rate, fx.date) + (fx.stale ? " · 오프라인, 저장된 환율" : "");
+      });
+    }
+    curSel.addEventListener("change", function () {
+      // 소수 안 되는 통화로 바꾸면 소수점 정리
+      if (!curInfo(curSel.value).dec && amtIn.value.indexOf(".") >= 0) {
+        var n = Math.round(parseAmt());
+        amtIn.value = n ? n.toLocaleString("ko-KR") : "";
+      }
+      updateFx();
+    });
+
     var memoIn = makeInput("text");
-    memoIn.placeholder = "선택 · 예: 22,400엔";
+    memoIn.placeholder = "선택";
     var dateSel = document.createElement("select");
     var allOpt = document.createElement("option");
     allOpt.value = "";
@@ -907,11 +1037,20 @@
       o.textContent = (i + 1) + "일차 · " + d.slice(5);
       dateSel.appendChild(o);
     });
+    // 환율 기준일: 고른 날짜, '전체 일정'이면 여행 시작일 (미래면 오늘)
+    function fxDate() {
+      return dateSel.value || trip.startDate || todayStr();
+    }
+    dateSel.addEventListener("change", updateFx);
+
     var twoCol = document.createElement("div");
     twoCol.className = "two-col";
     twoCol.appendChild(makeField("분류", catSel));
-    twoCol.appendChild(makeField("금액 (원)", amtIn));
+    twoCol.appendChild(makeField("통화", curSel));
     sec.appendChild(twoCol);
+    amtField = makeField("금액 (원)", amtIn);
+    sec.appendChild(amtField);
+    sec.appendChild(fxNote);
     sec.appendChild(makeField("날짜", dateSel));
     sec.appendChild(makeField("내용", titleIn));
     sec.appendChild(makeField("메모", memoIn));
@@ -944,8 +1083,12 @@
       catSel.value = it ? it.cat : "food";
       dateSel.value = it ? (it.date || "") : "";
       titleIn.value = it ? (it.title || "") : "";
-      amtIn.value = it && it.amount ? Number(it.amount).toLocaleString("ko-KR") : "";
+      var cur = it ? (it.cur || "KRW") : (trip.lastCur || "KRW");
+      curSel.value = cur;
+      var shown = it ? (cur !== "KRW" ? it.orig : it.amount) : 0;
+      amtIn.value = shown ? Number(shown).toLocaleString("ko-KR", { maximumFractionDigits: curInfo(cur).dec }) : "";
       memoIn.value = it ? (it.memo || "") : "";
+      updateFx();
       saveBtn.textContent = it ? "수정 저장" : "+ 경비 추가";
       cancelBtn.style.display = it ? "" : "none";
       delLink.style.display = it ? "" : "none";
@@ -972,6 +1115,12 @@
       var a = document.createElement("span");
       a.className = "exp-amt";
       a.textContent = won(Number(x.amount) || 0);
+      if (x.cur && x.cur !== "KRW" && x.orig) {
+        var o = document.createElement("small");
+        o.className = "exp-orig";
+        o.textContent = fmtOrig(x.orig, x.cur);
+        a.appendChild(o);
+      }
       row.appendChild(t);
       row.appendChild(a);
       row.addEventListener("click", function () {
@@ -989,23 +1138,61 @@
       list.appendChild(empty);
     }
 
+    var saving = false;
     saveBtn.addEventListener("click", function () {
-      var amount = Number(String(amtIn.value).replace(/[^\d]/g, ""));
-      if (!amount) { alert("금액을 숫자로 입력해주세요."); return; }
-      var it = editingItem();
-      if (!it) {
-        it = { id: uid() };
-        trip.expenses.push(it);
+      if (saving) return;
+      var val = parseAmt();
+      if (!val) { alert("금액을 숫자로 입력해주세요."); return; }
+      var code = curSel.value;
+      var forDate = fxDate();
+      var editing = editingItem();
+
+      function commit(rate, rateDate) {
+        var it = editingItem();
+        if (!it) {
+          it = { id: uid() };
+          trip.expenses.push(it);
+        }
+        it.cat = catSel.value;
+        it.date = dateSel.value;
+        it.title = titleIn.value.trim();
+        it.memo = memoIn.value.trim();
+        if (code === "KRW") {
+          it.amount = Math.round(val);
+          delete it.cur; delete it.orig; delete it.rate; delete it.rateDate; delete it.fxFor;
+        } else {
+          it.cur = code;
+          it.orig = val;
+          it.rate = rate;
+          it.rateDate = rateDate;
+          it.fxFor = forDate;
+          it.amount = Math.round(val * rate);
+        }
+        trip.lastCur = code;
+        editExpenseIdByTrip[trip.id] = null;
+        saveTrips();
+        renderAll();
+        showToast(code === "KRW" ? "경비를 저장했습니다" : "저장: " + fmtOrig(val, code) + " → " + won(val * rate));
       }
-      it.cat = catSel.value;
-      it.date = dateSel.value;
-      it.title = titleIn.value.trim();
-      it.amount = amount;
-      it.memo = memoIn.value.trim();
-      editExpenseIdByTrip[trip.id] = null;
-      saveTrips();
-      renderAll();
-      showToast("경비를 저장했습니다");
+
+      if (code === "KRW") { commit(); return; }
+      // 수정할 때 통화·기준일이 그대로면 처음 저장한 환율 유지
+      if (editing && editing.cur === code && editing.fxFor === forDate && editing.rate) {
+        commit(editing.rate, editing.rateDate); return;
+      }
+      saving = true;
+      saveBtn.disabled = true;
+      getFxRates(forDate).then(function (fx) {
+        saving = false;
+        saveBtn.disabled = false;
+        if (fx && fx.rates[code]) { commit(fx.rates[code], fx.date); return; }
+        var c = curInfo(code);
+        var per = c.per || 1;
+        var input = prompt("환율을 못 불러왔어요 (인터넷 확인). " + per.toLocaleString("ko-KR") + c.unit + "에 몇 원인지 직접 입력해주세요.", "");
+        var n = Number(String(input || "").replace(/[^\d.]/g, ""));
+        if (!n) return;
+        commit(n / per, forDate);
+      });
     });
 
     cancelBtn.addEventListener("click", function () {
